@@ -90,7 +90,7 @@
 
 <div class="hud">
   <div class="pill" id="camPill"><span class="dot" id="camDot"></span><span id="camText">正在申请摄像头…</span></div>
-  <div class="pill"><span class="dot on"></span><span>点击屏幕放烟花 · 挥手改变风向</span></div>
+  <div class="pill"><span class="dot on"></span><span>点击放烟花 · 挥手有火球 · 甩手射烟花</span></div>
 </div>
 
 <div class="campreview" id="camPreview">
@@ -205,7 +205,7 @@
   /* =========================================================
      四、烟花
      ========================================================= */
-  var rockets = [], sparks = [];
+  var rockets = [], sparks = [], shooters = [];
   var HUES = [42, 30, 12, 350, 330, 195, 175, 280, 55];
   var ambientTimer = 0;
 
@@ -270,6 +270,9 @@
     energy: 0, hx: 0.5, hy: 0.5, hasHand: false,
     px: 0.5, py: 0.5,               // 上一帧手的位置（算摆动速度用）
     vx: 0, vy: 0,                   // 摆动速度（平滑后）
+    speed: 0,                       // 摆动速度标量
+    history: [],                    // 手的轨迹点，用于火球拖尾
+    flickAt: 0,                     // 上次甩手放烟花的时刻
     lastSample: 0, lastMotionAt: 0,
     windX: 0, windY: 0
   };
@@ -296,7 +299,7 @@
       function onReady() {
         if (cam.ready) return;
         cam.ready = true;
-        setCamState('on', '摄像头已开启 · 挥手控制风向');
+        setCamState('on', '摄像头已开启 · 挥手带火球');
         camPreview.classList.add('show');
         setTimeout(function () {
           if (cam.ready && cam.energy < 0.02) camPreview.classList.remove('show');
@@ -392,12 +395,18 @@
       wy = Math.max(-0.8, Math.min(0.8, wy));
       cam.windX += (wx - cam.windX) * 0.26;
       cam.windY += (wy - cam.windY) * 0.26;
+
+      cam.speed = Math.hypot(cam.vx, cam.vy);
+      cam.history.push({ x: cam.hx, y: cam.hy, t: now });
+      if (cam.history.length > 26) cam.history.shift();
     } else {
       // 手停下后风逐渐减弱，烟花缓缓收住
       cam.windX *= 0.94;
       cam.windY *= 0.94;
       cam.vx *= 0.9;
       cam.vy *= 0.9;
+      cam.speed *= 0.9;
+      if (cam.history.length) cam.history.shift();
     }
 
     motionMeter.style.width = (cam.energy * 100).toFixed(0) + '%';
@@ -423,6 +432,7 @@
     cy = H * (H > W ? 0.385 : 0.395);
 
     buildSnow();
+    cam.history.length = 0;
   }
 
   function project(x, y, z, cosA, sinA) {
@@ -602,6 +612,37 @@
       }
     }
 
+    /* --- 手甩出的烟花弹 --- */
+    for (var sh = shooters.length - 1; sh >= 0; sh--) {
+      var so = shooters[sh];
+      so.vy += 0.032 * dt;
+      so.x += so.vx * dt;
+      so.y += so.vy * dt;
+      so.vx *= Math.pow(0.972, dt);
+      so.vy *= Math.pow(0.972, dt);
+      so.trail.push({ x: so.x, y: so.y });
+      if (so.trail.length > 10) so.trail.shift();
+      so.life -= so.decay * dt;
+
+      for (var st = 0; st < so.trail.length; st++) {
+        var tp = so.trail[st];
+        var tk = st / so.trail.length;
+        var ts = 4 + tk * 20;
+        ctx.globalAlpha = tk * 0.55;
+        ctx.drawImage(sprite('hsla(' + so.hue + ',100%,72%,0.9)'),
+          tp.x - ts / 2, tp.y - ts / 2, ts, ts);
+      }
+
+      var shs = 30;
+      ctx.globalAlpha = 0.95;
+      ctx.drawImage(sprite('rgba(255,246,220,1)'), so.x - shs / 2, so.y - shs / 2, shs, shs);
+
+      if (so.life <= 0 || so.y < 40) {
+        explode(so.x, so.y, so.hue);
+        shooters.splice(sh, 1);
+      }
+    }
+
     /* --- 烟花：爆炸粒子 --- */
     var windX = cam.windX, windY = cam.windY;
     for (var s = sparks.length - 1; s >= 0; s--) {
@@ -616,8 +657,10 @@
         continue;
       }
 
-      sp.vx += windX * 0.075 * sp.wind * dt;
-      sp.vy += (0.048 + windY * 0.06 * sp.wind) * dt;
+      var gk = sp.gk === undefined ? 0.048 : sp.gk;
+      var wk = sp.wk === undefined ? 0.075 : sp.wk;
+      sp.vx += windX * wk * sp.wind * dt;
+      sp.vy += (gk + windY * wk * 0.8 * sp.wind) * dt;
       sp.vx *= Math.pow(sp.drag, dt);
       sp.vy *= Math.pow(sp.drag, dt);
       sp.x += sp.vx * dt;
@@ -661,38 +704,93 @@
       ctx.beginPath(); ctx.arc(f.x, f.y, Math.max(0.8, f.r * 0.62), 0, 6.283); ctx.fill();
     }
 
-    /* --- 手部位置指示环 --- */
+    /* --- 手部火球：跟着手走，挥手拉出火尾，甩手放烟花 --- */
     var ringTarget = cam.hasHand ? 1 : 0;
-    handRing.a += (ringTarget - handRing.a) * 0.12;
-    if (handRing.a > 0.02) {
-      var hxp = cam.hx * W, hyp = cam.hy * H;
-      handRing.x += (hxp - handRing.x) * 0.2;
-      handRing.y += (hyp - handRing.y) * 0.2;
-      var ringR = (26 + cam.energy * 46) * (0.9 + 0.1 * Math.sin(time * 4));
-      ctx.globalAlpha = handRing.a * 0.55;
-      ctx.strokeStyle = 'rgba(140,225,255,0.85)';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath(); ctx.arc(handRing.x, handRing.y, ringR, 0, 6.283); ctx.stroke();
-      ctx.globalAlpha = handRing.a * 0.18;
-      ctx.beginPath(); ctx.arc(handRing.x, handRing.y, ringR * 0.55, 0, 6.283); ctx.fill();
+    handRing.a += (ringTarget - handRing.a) * 0.16;
 
-      // 风向箭头：指向当前风的方向，长度随风力
-      var wlen = Math.min(1, Math.hypot(windX, windY));
-      if (wlen > 0.06) {
-        var ang = Math.atan2(windY, windX);
-        var L = ringR * (0.7 + wlen * 1.5);
-        var ax = handRing.x, ay = handRing.y;
-        var ex = ax + Math.cos(ang) * L, ey = ay + Math.sin(ang) * L;
-        ctx.globalAlpha = handRing.a * (0.35 + wlen * 0.5);
-        ctx.strokeStyle = 'rgba(160,235,255,0.95)';
-        ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ex, ey); ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(ex, ey);
-        ctx.lineTo(ex - Math.cos(ang - 0.45) * 9, ey - Math.sin(ang - 0.45) * 9);
-        ctx.moveTo(ex, ey);
-        ctx.lineTo(ex - Math.cos(ang + 0.45) * 9, ey - Math.sin(ang + 0.45) * 9);
-        ctx.stroke();
+    var spd = cam.hasHand ? Math.min(0.12, cam.speed) : 0;
+    var spdN = Math.min(1, spd / 0.045);           // 0~1 归一化摆速
+
+    if (cam.hasHand) {
+      handRing.x += (cam.hx * W - handRing.x) * 0.34;
+      handRing.y += (cam.hy * H - handRing.y) * 0.34;
+    }
+
+    if (handRing.a > 0.02) {
+      var a0 = handRing.a;
+
+      // 1) 彗尾：沿当前运动的反方向拖一段渐细的光尾
+      if (spdN > 0.03) {
+        var vlen = Math.hypot(cam.vx, cam.vy) || 1;
+        var ux = cam.vx / vlen, uy = cam.vy / vlen;
+        var tailLen = 26 + spdN * 130;
+        ctx.lineCap = 'round';
+        for (var seg = 0; seg < 7; seg++) {
+          var s0 = seg / 7, s1 = (seg + 1) / 7;
+          var wgt = 1 - s0;
+          ctx.globalAlpha = a0 * 0.5 * Math.pow(wgt, 1.4);
+          ctx.strokeStyle = 'hsla(' + (30 + s0 * 26) + ',100%,' + (72 - s0 * 26) + '%,1)';
+          ctx.lineWidth = Math.max(1, 13 * wgt * a0);
+          ctx.beginPath();
+          ctx.moveTo(handRing.x - ux * tailLen * s0, handRing.y - uy * tailLen * s0);
+          ctx.lineTo(handRing.x - ux * tailLen * s1, handRing.y - uy * tailLen * s1);
+          ctx.stroke();
+        }
+      }
+
+      // 2) 火球本体：外晕 + 内核
+      var glowR = (92 + spdN * 120) * a0 * (0.94 + 0.06 * Math.sin(time * 9));
+      ctx.globalAlpha = (0.42 + spdN * 0.3) * a0;
+      ctx.drawImage(sprite('rgba(255,150,55,0.95)'),
+        handRing.x - glowR / 2, handRing.y - glowR / 2, glowR, glowR);
+
+      var midR = glowR * 0.52;
+      ctx.globalAlpha = 0.75 * a0;
+      ctx.drawImage(sprite('rgba(255,214,130,1)'),
+        handRing.x - midR / 2, handRing.y - midR / 2, midR, midR);
+
+      var coreR = (16 + spdN * 12) * a0;
+      ctx.globalAlpha = 0.95 * a0;
+      ctx.drawImage(sprite('rgba(255,252,238,1)'),
+        handRing.x - coreR / 2, handRing.y - coreR / 2, coreR, coreR);
+
+      // 3) 挥手时不断甩出火星
+      if (spd > 0.0035 && sparks.length < 800) {
+        var emitN = Math.min(3, 1 + Math.floor(spdN * 2.2));
+        var baseAng = Math.atan2(-cam.vy, -cam.vx);
+        for (var e = 0; e < emitN; e++) {
+          var ea = baseAng + (Math.random() - 0.5) * 1.6;
+          var esp = (0.35 + Math.random() * 1.5) * (0.7 + spdN * 0.9);
+          sparks.push({
+            x: handRing.x + (Math.random() - 0.5) * 10,
+            y: handRing.y + (Math.random() - 0.5) * 10,
+            vx: Math.cos(ea) * esp + cam.vx * W * 0.07,
+            vy: Math.sin(ea) * esp + cam.vy * H * 0.07,
+            hue: 26 + Math.random() * 26,
+            life: 1,
+            decay: 0.03 + Math.random() * 0.03,
+            size: 0.6 + Math.random() * 0.9,
+            drag: 0.9,
+            wind: 0.15,
+            gk: 0.008,
+            wk: 0.012
+          });
+        }
+      }
+
+      // 4) 甩手：沿摆动方向射出一颗烟花，飞一小段再炸
+      if (spd > 0.021 && now - cam.flickAt > 900 && shooters.length < 2) {
+        cam.flickAt = now;
+        var sa = Math.atan2(cam.vy, cam.vx);
+        var power = 4.5 + spdN * 6;
+        shooters.push({
+          x: handRing.x, y: handRing.y,
+          vx: Math.cos(sa) * power,
+          vy: Math.sin(sa) * power,
+          life: 1, decay: 0.036,
+          hue: [30, 12, 350, 195, 45][(Math.random() * 5) | 0],
+          trail: []
+        });
       }
     }
 
@@ -702,7 +800,7 @@
     /* --- 环境烟花 --- */
     ambientTimer -= dt;
     if (ambientTimer <= 0 && sparks.length < 260) {
-      ambientTimer = 95 + Math.random() * 150;
+      ambientTimer = 210 + Math.random() * 260;
       launchRocket(W * (0.18 + Math.random() * 0.64), H * (0.16 + Math.random() * 0.26));
     }
 
