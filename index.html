@@ -142,10 +142,12 @@
      ========================================================= */
   var TREE_H = 560, TREE_R = 200, SPIRALS = 10, PER_SPIRAL = 400;
   var NEEDLE = '#3f9c63', NEEDLE2 = '#7ddfa4';
-  var points = [], ornaments = [], starPoints = [];
+  var points = [], understory = [], branchLines = [], collarPoints = [];
+  var ornaments = [], starPoints = [];
 
   function buildTree() {
-    points = []; ornaments = []; starPoints = [];
+    points = []; understory = []; branchLines = []; collarPoints = [];
+    ornaments = []; starPoints = [];
     for (var s = 0; s < SPIRALS; s++) {
       for (var i = 0; i < PER_SPIRAL; i++) {
         var t = i / (PER_SPIRAL - 1);
@@ -162,6 +164,52 @@
         });
       }
     }
+
+    /* 低层枝叶：向下垂落并包住树干顶部，消除锥形粒子与圆柱之间的断层。 */
+    for (var u = 0; u < 920; u++) {
+      var tier = Math.floor(Math.random() * 7);
+      var tierY = 10 + tier * 25 + Math.random() * 22;
+      var reach = TREE_R * Math.pow(1 - tierY / TREE_H, 1.06);
+      var radial = 14 + Math.random() * Math.max(18, reach - 14);
+      var edge = radial / Math.max(1, reach);
+      var droop = Math.pow(edge, 1.7) * (9 + tier * 1.2) + Math.random() * 5;
+      var ua = Math.random() * Math.PI * 2;
+      understory.push({
+        x: Math.cos(ua) * radial,
+        y: tierY - droop,
+        z: Math.sin(ua) * radial,
+        seed: Math.random() * 6.283,
+        size: 0.65 + Math.random() * 1.0,
+        bright: 0.28 + Math.random() * 0.48
+      });
+    }
+
+    for (var tierLine = 0; tierLine < 7; tierLine++) {
+      var lineY = 20 + tierLine * 24;
+      var lineReach = TREE_R * Math.pow(1 - lineY / TREE_H, 1.04);
+      for (var branch = 0; branch < 12; branch++) {
+        branchLines.push({
+          y: lineY + Math.random() * 9,
+          angle: branch * Math.PI * 2 / 12 + tierLine * 0.31 + (Math.random() - 0.5) * 0.16,
+          length: lineReach * (0.58 + Math.random() * 0.34),
+          droop: 11 + Math.random() * 19,
+          tier: tierLine
+        });
+      }
+    }
+
+    for (var c = 0; c < 86; c++) {
+      var ca = Math.random() * Math.PI * 2;
+      var cr = Math.pow(Math.random(), 0.82) * 92;
+      collarPoints.push({
+        x: Math.cos(ca) * cr,
+        y: 22 + Math.random() * 76 - cr * 0.06,
+        z: Math.sin(ca) * cr,
+        size: 0.8 + Math.random() * 1.4,
+        seed: Math.random() * 6.283
+      });
+    }
+
     for (var k = 0; k < 130; k++) {
       var tt = Math.pow(Math.random(), 0.85);
       var rr = TREE_R * Math.pow(1 - tt, 1.15) * (0.96 + Math.random() * 0.16);
@@ -250,7 +298,7 @@
   }
 
   /* =========================================================
-     五、摄像头 + 手部摆动检测
+     五、摄像头 + 手部跟踪
      ========================================================= */
   var video = document.getElementById('cam');
   var camPill = document.getElementById('camPill');
@@ -259,28 +307,240 @@
   var camPreview = document.getElementById('camPreview');
   var motionMeter = document.getElementById('motionMeter');
 
-  var MW = 64, MH = 48;
+  var MW = 128, MH = 96;
   var mCanvas = document.createElement('canvas');
   mCanvas.width = MW; mCanvas.height = MH;
   var mCtx = mCanvas.getContext('2d', { willReadFrequently: true });
+  var HAND_MODEL = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240';
 
   var cam = {
     stream: null, ready: false, denied: false,
     prevGray: null, gray: new Float32Array(MW * MH),
-    energy: 0, hx: 0.5, hy: 0.5, hasHand: false,
-    px: 0.5, py: 0.5,               // 上一帧手的位置（算摆动速度用）
-    vx: 0, vy: 0,                   // 摆动速度（平滑后）
-    speed: 0,                       // 摆动速度标量
-    history: [],                    // 手的轨迹点，用于火球拖尾
+    energy: 0, hasHand: false,
+    x: 0, y: 0,                     // 映射到屏幕后的手掌位置
+    rawX: 0, rawY: 0,
+    vx: 0, vy: 0,                   // 屏幕像素 / 秒
+    speed: 0,
+    samples: [],                    // 最近 180ms 的稳定位置，用于甩手判定
+    hasPoint: false, lastPointAt: 0, lastSeenAt: 0,
     flickAt: 0,                     // 上次甩手放烟花的时刻
     lastSample: 0, lastMotionAt: 0,
-    windX: 0, windY: 0
+    windX: 0, windY: 0,
+    tracker: null, trackerState: 'motion', trackerBusy: false,
+    lastTrackerFrame: 0, lastHiddenAt: 0, statusText: ''
   };
 
   function setCamState(mode, text) {
     camText.textContent = text;
+    cam.statusText = text;
     camDot.className = 'dot' + (mode === 'on' ? ' on' : mode === 'warn' ? ' warn' : '');
     camPill.classList.toggle('action', mode !== 'on');
+  }
+
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  /* 摄像头是 object-fit:cover，坐标必须按可见裁切区映射，不能直接拉伸。 */
+  function mapVideoPoint(nx, ny) {
+    var vw = video.videoWidth || 640;
+    var vh = video.videoHeight || 480;
+    var videoAspect = vw / vh;
+    var viewAspect = W / H;
+    var cropW = 1, cropH = 1, left = 0, top = 0;
+
+    if (viewAspect > videoAspect) {
+      cropH = videoAspect / viewAspect;
+      top = (1 - cropH) * 0.5;
+    } else {
+      cropW = viewAspect / videoAspect;
+      left = (1 - cropW) * 0.5;
+    }
+
+    var vx = (nx - left) / cropW;
+    var vy = (ny - top) / cropH;
+    return {
+      x: (1 - vx) * W,
+      y: vy * H,
+      visible: vx > -0.08 && vx < 1.08 && vy > -0.08 && vy < 1.08
+    };
+  }
+
+  function updateTrackerStatus() {
+    var text;
+    if (cam.trackerState === 'loading') {
+      text = '摄像头已开启 · 正在加载精准跟手';
+    } else if (cam.trackerState === 'hand') {
+      text = cam.hasHand ? '手掌已锁定 · 快速甩手放烟花' : '精准跟手已就绪 · 把手放进画面';
+    } else {
+      text = '摄像头已开启 · 动作跟手（快速甩手可放烟花）';
+    }
+    if (text !== cam.statusText) setCamState('on', text);
+  }
+
+  function resetHandSamples(x, y, now) {
+    cam.samples.length = 0;
+    cam.samples.push({ x: x, y: y, t: now });
+  }
+
+  /* 快时少平滑、慢时重平滑；短预测只补偿模型约一帧的处理延迟。 */
+  function registerHandPoint(x, y, now) {
+    if (!cam.hasPoint) {
+      cam.x = cam.rawX = x;
+      cam.y = cam.rawY = y;
+      cam.vx = cam.vy = cam.speed = 0;
+      cam.hasPoint = true;
+      resetHandSamples(x, y, now);
+    } else {
+      var dt = clamp((now - cam.lastPointAt) / 1000, 0.012, 0.12);
+      var rawVx = (x - cam.rawX) / dt;
+      var rawVy = (y - cam.rawY) / dt;
+      var rawSpeed = Math.hypot(rawVx, rawVy);
+      var distance = Math.hypot(x - cam.x, y - cam.y);
+      var visualSpeed = distance / dt;
+      var tau = visualSpeed > 1100 ? 0.008 : visualSpeed > 320 ? 0.020 : 0.055;
+      var alpha = 1 - Math.exp(-dt / tau);
+
+      cam.x += (x - cam.x) * alpha;
+      cam.y += (y - cam.y) * alpha;
+      cam.rawX = x;
+      cam.rawY = y;
+      cam.vx += (rawVx - cam.vx) * 0.58;
+      cam.vy += (rawVy - cam.vy) * 0.58;
+      cam.speed = Math.hypot(cam.vx, cam.vy);
+
+      cam.samples.push({ x: cam.x, y: cam.y, t: now });
+      while (cam.samples.length && now - cam.samples[0].t > 190) cam.samples.shift();
+    }
+
+    cam.lastPointAt = now;
+    cam.lastSeenAt = now;
+    cam.hasHand = true;
+    cam.lastMotionAt = now;
+  }
+
+  function markHandMissing(now) {
+    if (cam.hasHand && now - cam.lastSeenAt > 260) {
+      cam.hasHand = false;
+      cam.hasPoint = false;
+      cam.samples.length = 0;
+    }
+    if (!cam.hasHand) {
+      cam.vx *= Math.pow(0.88, 1);
+      cam.vy *= Math.pow(0.88, 1);
+      cam.speed *= 0.88;
+    }
+  }
+
+  /* 从最近 140ms 的位移取甩手方向；比单帧速度更稳，方向也更准确。 */
+  function readSwipe(now) {
+    if (!cam.hasHand || now - cam.flickAt < 900 || cam.samples.length < 3) return null;
+    var last = cam.samples[cam.samples.length - 1];
+    if (now - last.t > 60) return null;
+    var first = cam.samples[0];
+    var maxAge = Math.min(145, now - first.t);
+
+    for (var i = cam.samples.length - 1; i >= 0; i--) {
+      if (now - cam.samples[i].t <= maxAge) {
+        first = cam.samples[i];
+      } else {
+        break;
+      }
+    }
+
+    var span = (last.t - first.t) / 1000;
+    if (span < 0.045) return null;
+    var dx = last.x - first.x;
+    var dy = last.y - first.y;
+    var distance = Math.hypot(dx, dy);
+    var speed = distance / span;
+    var minDistance = clamp(Math.min(W, H) * 0.085, 38, 82);
+
+    if (distance < minDistance || speed < 820 || cam.speed < 680) return null;
+    if (dx * cam.vx + dy * cam.vy < 0) return null;
+
+    return { angle: Math.atan2(dy, dx), speed: speed, distance: distance };
+  }
+
+  function loadHandTracker() {
+    if (cam.tracker || cam.trackerState === 'loading') return;
+
+    function createTracker() {
+      if (!window.Hands) {
+        cam.trackerState = 'motion';
+        updateTrackerStatus();
+        return;
+      }
+      try {
+        var hands = new window.Hands({
+          locateFile: function (file) { return HAND_MODEL + '/' + file; }
+        });
+        hands.setOptions({
+          maxNumHands: 1,
+          modelComplexity: 0,
+          minDetectionConfidence: 0.55,
+          minTrackingConfidence: 0.48
+        });
+        hands.onResults(function (results) {
+          var now = performance.now();
+          cam.trackerState = 'hand';
+          var list = results.multiHandLandmarks || [];
+          if (!list.length) {
+            markHandMissing(now);
+            updateTrackerStatus();
+            return;
+          }
+
+          var lm = list[0];
+          var palm = [0, 5, 9, 13, 17];
+          var weights = [0.12, 0.20, 0.26, 0.22, 0.20];
+          var px = 0, py = 0;
+          for (var i = 0; i < palm.length; i++) {
+            px += lm[palm[i]].x * weights[i];
+            py += lm[palm[i]].y * weights[i];
+          }
+          var mapped = mapVideoPoint(px, py);
+          if (mapped.visible) registerHandPoint(mapped.x, mapped.y, now);
+          else markHandMissing(now);
+          updateTrackerStatus();
+        });
+        cam.tracker = hands;
+        cam.trackerState = 'loading';
+        updateTrackerStatus();
+      } catch (e) {
+        cam.trackerState = 'motion';
+        updateTrackerStatus();
+      }
+    }
+
+    if (window.Hands) {
+      createTracker();
+      return;
+    }
+    cam.trackerState = 'loading';
+    var script = document.createElement('script');
+    script.src = HAND_MODEL + '/hands.js';
+    script.crossOrigin = 'anonymous';
+    script.onload = createTracker;
+    script.onerror = function () {
+      cam.trackerState = 'motion';
+      updateTrackerStatus();
+    };
+    document.head.appendChild(script);
+  }
+
+  function pumpHandTracker(now) {
+    if (!cam.ready || !cam.tracker || cam.trackerBusy || video.readyState < 2) return;
+    if (now - cam.lastTrackerFrame < 30) return;
+    cam.lastTrackerFrame = now;
+    cam.trackerBusy = true;
+    cam.tracker.send({ image: video }).catch(function () {
+      cam.trackerState = 'motion';
+      cam.tracker = null;
+      updateTrackerStatus();
+    }).then(function () {
+      cam.trackerBusy = false;
+    });
   }
 
   function startCamera() {
@@ -299,7 +559,8 @@
       function onReady() {
         if (cam.ready) return;
         cam.ready = true;
-        setCamState('on', '摄像头已开启 · 挥手带火球');
+        setCamState('on', '摄像头已开启 · 正在加载精准跟手');
+        loadHandTracker();
         camPreview.classList.add('show');
         setTimeout(function () {
           if (cam.ready && cam.energy < 0.02) camPreview.classList.remove('show');
@@ -317,7 +578,7 @@
       cam.denied = true;
       var name = (err && err.name) || '';
       if (name === 'NotAllowedError' || name === 'SecurityError') {
-        setCamState('warn', '点此授权摄像头 · 挥手控风');
+        setCamState('warn', '点此授权摄像头 · 开启精准跟手');
       } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
         setCamState('warn', '未检测到摄像头 · 点击屏幕放烟花');
       } else {
@@ -333,7 +594,7 @@
 
   function sampleMotion(now) {
     if (!cam.ready || video.readyState < 2) return;
-    if (now - cam.lastSample < 68) return;
+    if (now - cam.lastSample < 34) return;
     cam.lastSample = now;
 
     mCtx.drawImage(video, 0, 0, MW, MH);
@@ -351,8 +612,8 @@
         if (prev) {
           var d = g - prev[i];
           if (d < 0) d = -d;
-          if (d > 22) {
-            var w = d - 22;
+          if (d > 18) {
+            var w = d - 18;
             sum += w; sx += x * w; sy += y * w; count++;
           }
         }
@@ -365,48 +626,30 @@
     var ratio = count / (MW * MH);
     var energy = Math.min(1, ratio * 4.2);
 
-    if (count > 26) {
+    if (count > 44) {
       var gx = sx / sum / MW;
       var gy = sy / sum / MH;
-      cam.hx += ((1 - gx) - cam.hx) * 0.28;   // 预览镜像，控制坐标翻转
-      cam.hy += (gy - cam.hy) * 0.28;
-      cam.hasHand = true;
-      cam.lastMotionAt = now;
       cam.energy += (energy - cam.energy) * 0.32;
+
+      /* 精确模型可用时，运动检测只在模型短暂丢失后接管。 */
+      if (cam.trackerState !== 'hand' || now - cam.lastSeenAt > 420) {
+        var mapped = mapVideoPoint(1 - gx, gy);
+        if (mapped.visible) registerHandPoint(mapped.x, mapped.y, now);
+      }
     } else {
       cam.energy += (0 - cam.energy) * 0.10;
-      if (now - cam.lastMotionAt > 700) cam.hasHand = false;
+      if (cam.trackerState !== 'hand' && now - cam.lastMotionAt > 620) markHandMissing(now);
     }
 
-    // 摆动速度 = 手位置的帧间变化；风向跟着「摆动的方向」走
-    var nvx = cam.hx - cam.px;
-    var nvy = cam.hy - cam.py;
-    cam.px = cam.hx;
-    cam.py = cam.hy;
-
     if (cam.hasHand) {
-      cam.vx += (nvx - cam.vx) * 0.5;
-      cam.vy += (nvy - cam.vy) * 0.5;
-
-      // 速度 → 风力：摆得越快风越大，方向就是摆动方向
-      var wx = cam.vx * 14;
-      var wy = cam.vy * 10;
-      wx = Math.max(-1.6, Math.min(1.6, wx));
-      wy = Math.max(-0.8, Math.min(0.8, wy));
+      var wx = clamp(cam.vx / 900, -1.6, 1.6);
+      var wy = clamp(cam.vy / 1200, -0.8, 0.8);
       cam.windX += (wx - cam.windX) * 0.26;
       cam.windY += (wy - cam.windY) * 0.26;
-
-      cam.speed = Math.hypot(cam.vx, cam.vy);
-      cam.history.push({ x: cam.hx, y: cam.hy, t: now });
-      if (cam.history.length > 26) cam.history.shift();
     } else {
-      // 手停下后风逐渐减弱，烟花缓缓收住
       cam.windX *= 0.94;
       cam.windY *= 0.94;
-      cam.vx *= 0.9;
-      cam.vy *= 0.9;
-      cam.speed *= 0.9;
-      if (cam.history.length) cam.history.shift();
+      markHandMissing(now);
     }
 
     motionMeter.style.width = (cam.energy * 100).toFixed(0) + '%';
@@ -432,7 +675,13 @@
     cy = H * (H > W ? 0.385 : 0.395);
 
     buildSnow();
-    cam.history.length = 0;
+    cam.samples.length = 0;
+    cam.hasPoint = false;
+    if (cam.hasHand) {
+      cam.hasHand = false;
+      cam.lastSeenAt = 0;
+    }
+    handRing.trail.length = 0;
   }
 
   function project(x, y, z, cosA, sinA) {
@@ -451,7 +700,7 @@
      七、渲染主循环
      ========================================================= */
   var rot = 0, time = 0, lastTime = performance.now();
-  var handRing = { x: 0, y: 0, a: 0 };
+  var handRing = { x: 0, y: 0, a: 0, trail: [] };
 
   function draw() {
     var now = performance.now();
@@ -461,6 +710,7 @@
     rot += dt * 0.0068;
 
     sampleMotion(now);
+    pumpHandTracker(now);
 
     var cosA = Math.cos(rot), sinA = Math.sin(rot);
     ctx.clearRect(0, 0, W, H);
@@ -472,58 +722,205 @@
     ctx.fillStyle = gl;
     ctx.fillRect(0, 0, W, H);
 
-    /* --- 树干（实心柱体，先画在树后面） --- */
-    var TB_Y = -82, TT_Y = 20, T_RAD = 31;
+    /* --- 树干（微弯收腰、根部外扩、树皮沟壑，先画在树后面） --- */
+    var TB_Y = -82, TT_Y = 72, T_RAD = 31;
     var pb = project(0, TB_Y, 0, cosA, sinA);
     var pt = project(0, TT_Y, 0, cosA, sinA);
-    var wb = T_RAD * unit * pb.s * 2.1;
-    var wt = T_RAD * unit * pt.s * 2.1;
+    var wb = T_RAD * unit * pb.s * 2.25;
+    var wt = T_RAD * unit * pt.s * 1.56;
+    var trunkH = pb.sy - pt.sy;
 
-    // 落地阴影
+    function trunkShape() {
+      ctx.beginPath();
+      ctx.moveTo(pb.sx - wb * 0.66, pb.sy + wb * 0.025);
+      ctx.bezierCurveTo(
+        pb.sx - wb * 0.59, pb.sy - trunkH * 0.09,
+        pb.sx - wb * 0.42, pb.sy - trunkH * 0.08,
+        pb.sx - wb * 0.47, pb.sy - trunkH * 0.20
+      );
+      ctx.bezierCurveTo(
+        pb.sx - wb * 0.43, pb.sy - trunkH * 0.42,
+        pt.sx - wt * 0.54, pt.sy + trunkH * 0.26,
+        pt.sx - wt * 0.50, pt.sy
+      );
+      ctx.quadraticCurveTo(pt.sx, pt.sy - wt * 0.10, pt.sx + wt * 0.50, pt.sy);
+      ctx.bezierCurveTo(
+        pt.sx + wt * 0.55, pt.sy + trunkH * 0.26,
+        pb.sx + wb * 0.45, pb.sy - trunkH * 0.42,
+        pb.sx + wb * 0.48, pb.sy - trunkH * 0.20
+      );
+      ctx.bezierCurveTo(
+        pb.sx + wb * 0.43, pb.sy - trunkH * 0.08,
+        pb.sx + wb * 0.62, pb.sy - trunkH * 0.09,
+        pb.sx + wb * 0.67, pb.sy + wb * 0.025
+      );
+      ctx.quadraticCurveTo(pb.sx, pb.sy + wb * 0.075, pb.sx - wb * 0.66, pb.sy + wb * 0.025);
+      ctx.closePath();
+    }
+
+    // 落地阴影：两层软影 + 根部接触影
     ctx.save();
     ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    var groundShadow = ctx.createRadialGradient(pb.sx, pb.sy + 3, 0, pb.sx, pb.sy + 3, wb * 1.75);
+    groundShadow.addColorStop(0, 'rgba(0,0,0,0.62)');
+    groundShadow.addColorStop(0.56, 'rgba(0,0,0,0.31)');
+    groundShadow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = groundShadow;
     ctx.beginPath();
-    ctx.ellipse(pb.sx, pb.sy + 2, wb * 1.5, wb * 0.28, 0, 0, 6.283);
+    ctx.ellipse(pb.sx, pb.sy + 3, wb * 1.78, wb * 0.34, 0, 0, 6.283);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.38)';
+    ctx.beginPath();
+    ctx.ellipse(pb.sx, pb.sy + wb * 0.02, wb * 0.86, wb * 0.12, 0, 0, 6.283);
     ctx.fill();
 
-    // 柱体
+    // 树干底色
     var tg = ctx.createLinearGradient(pb.sx - wb * 0.5, 0, pb.sx + wb * 0.5, 0);
-    tg.addColorStop(0, '#180e06');
-    tg.addColorStop(0.22, '#33200f');
-    tg.addColorStop(0.52, '#573a21');
-    tg.addColorStop(0.74, '#3a2514');
-    tg.addColorStop(1, '#130b04');
-    ctx.beginPath();
-    ctx.moveTo(pb.sx - wb / 2, pb.sy);
-    ctx.lineTo(pb.sx + wb / 2, pb.sy);
-    ctx.lineTo(pt.sx + wt / 2, pt.sy);
-    ctx.lineTo(pt.sx - wt / 2, pt.sy);
-    ctx.closePath();
+    tg.addColorStop(0, '#120a05');
+    tg.addColorStop(0.16, '#2c190c');
+    tg.addColorStop(0.38, '#5a3a22');
+    tg.addColorStop(0.56, '#76512f');
+    tg.addColorStop(0.76, '#3d2817');
+    tg.addColorStop(1, '#100904');
+    trunkShape();
     ctx.fillStyle = tg;
     ctx.fill();
 
-    // 树皮纹理
-    ctx.strokeStyle = 'rgba(18,10,5,0.34)';
-    ctx.lineWidth = Math.max(1, 1.1 * unit);
-    for (var b = 0; b < 4; b++) {
-      var rx0 = pb.sx - wb * 0.30 + b * (wb * 0.20);
-      var rx1 = pt.sx - wt * 0.30 + b * (wt * 0.20);
+    // 树皮纹理只裁在树干轮廓内
+    ctx.save();
+    trunkShape();
+    ctx.clip();
+
+    var sideLight = ctx.createLinearGradient(pb.sx - wb * 0.46, 0, pb.sx + wb * 0.46, 0);
+    sideLight.addColorStop(0, 'rgba(0,0,0,0.30)');
+    sideLight.addColorStop(0.26, 'rgba(255,188,111,0.025)');
+    sideLight.addColorStop(0.52, 'rgba(255,204,143,0.16)');
+    sideLight.addColorStop(0.72, 'rgba(255,173,90,0.035)');
+    sideLight.addColorStop(1, 'rgba(0,0,0,0.38)');
+    ctx.fillStyle = sideLight;
+    ctx.fillRect(pb.sx - wb * 0.7, pt.sy - 6, wb * 1.4, trunkH + 12);
+
+    ctx.lineCap = 'round';
+    for (var b = 0; b < 8; b++) {
+      var lane = (b + 0.5) / 8;
+      var rx0 = pb.sx + (lane - 0.5) * wb * 0.82;
+      var rx1 = pt.sx + (lane - 0.5) * wt * 0.78;
+      var bend = (b % 2 ? 1 : -1) * (1.4 + (b % 3) * 0.7) * unit;
+      ctx.strokeStyle = b === 3 ? 'rgba(255,205,137,0.12)' : 'rgba(16,8,3,0.42)';
+      ctx.lineWidth = Math.max(0.65, (b === 3 ? 1.05 : 1.3) * unit);
       ctx.beginPath();
       ctx.moveTo(rx0, pb.sy - wb * 0.04);
-      ctx.quadraticCurveTo((rx0 + rx1) / 2 + (b % 2 ? 3 : -3) * unit, (pb.sy + pt.sy) / 2, rx1, pt.sy + wt * 0.04);
+      ctx.bezierCurveTo(
+        rx0 + bend, pb.sy - trunkH * 0.36,
+        rx1 - bend * 0.5, pb.sy - trunkH * 0.72,
+        rx1, pt.sy + wt * 0.04
+      );
+      ctx.stroke();
+
+      if (b > 1 && b < 7) {
+        ctx.strokeStyle = 'rgba(12,6,2,0.30)';
+        ctx.lineWidth = Math.max(0.55, 0.8 * unit);
+        ctx.beginPath();
+        ctx.moveTo(rx0 + wb * 0.055, pb.sy - wb * 0.18);
+        ctx.quadraticCurveTo(rx0 + bend * 2, pb.sy - trunkH * 0.35, rx1 + wt * 0.02, pt.sy + wt * 0.09);
+        ctx.stroke();
+      }
+    }
+
+    // 两处低对比树结
+    for (var kn = 0; kn < 2; kn++) {
+      var kx = pb.sx + (kn ? wb * 0.19 : -wb * 0.13);
+      var ky = pb.sy - trunkH * (kn ? 0.33 : 0.62);
+      ctx.fillStyle = 'rgba(20,10,4,0.42)';
+      ctx.beginPath();
+      ctx.ellipse(kx, ky, Math.max(1.2, wb * 0.055), Math.max(1.8, wb * 0.085), -0.12, 0, 6.283);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,191,118,0.10)';
+      ctx.lineWidth = Math.max(0.6, 0.8 * unit);
+      ctx.beginPath();
+      ctx.arc(kx, ky, Math.max(1.8, wb * 0.095), 0.35, 2.75);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 两侧暖色轮廓与根部翻折
+    ctx.strokeStyle = 'rgba(255,184,112,0.22)';
+    ctx.lineWidth = Math.max(0.9, 1.25 * unit);
+    ctx.beginPath();
+    ctx.moveTo(pb.sx - wb * 0.60, pb.sy - trunkH * 0.08);
+    ctx.bezierCurveTo(pb.sx - wb * 0.48, pb.sy - trunkH * 0.40, pt.sx - wt * 0.54, pt.sy + trunkH * 0.28, pt.sx - wt * 0.50, pt.sy);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,214,154,0.13)';
+    ctx.beginPath();
+    ctx.moveTo(pb.sx + wb * 0.59, pb.sy - trunkH * 0.07);
+    ctx.bezierCurveTo(pb.sx + wb * 0.50, pb.sy - trunkH * 0.40, pt.sx + wt * 0.55, pt.sy + trunkH * 0.26, pt.sx + wt * 0.50, pt.sy);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(28,14,6,0.70)';
+    ctx.lineWidth = Math.max(0.8, 1.05 * unit);
+    ctx.beginPath();
+    ctx.moveTo(pb.sx - wb * 0.65, pb.sy + wb * 0.018);
+    ctx.quadraticCurveTo(pb.sx - wb * 0.36, pb.sy - wb * 0.06, pb.sx - wb * 0.20, pb.sy + wb * 0.03);
+    ctx.moveTo(pb.sx + wb * 0.66, pb.sy + wb * 0.018);
+    ctx.quadraticCurveTo(pb.sx + wb * 0.38, pb.sy - wb * 0.05, pb.sx + wb * 0.22, pb.sy + wb * 0.03);
+    ctx.stroke();
+    ctx.restore();
+
+    /* --- 树干与树冠之间的过渡枝叶 --- */
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+
+    var trunkHaze = ctx.createRadialGradient(
+      pt.sx, pt.sy + 18 * unit, 0,
+      pt.sx, pt.sy + 18 * unit, 148 * unit
+    );
+    trunkHaze.addColorStop(0, 'rgba(18,74,43,0.34)');
+    trunkHaze.addColorStop(0.52, 'rgba(15,66,39,0.16)');
+    trunkHaze.addColorStop(1, 'rgba(10,42,28,0)');
+    ctx.fillStyle = trunkHaze;
+    ctx.fillRect(pt.sx - 150 * unit, pt.sy - 130 * unit, 300 * unit, 300 * unit);
+
+    ctx.lineCap = 'round';
+    for (var bl = 0; bl < branchLines.length; bl++) {
+      var branch = branchLines[bl];
+      ctx.beginPath();
+      for (var bj = 0; bj <= 3; bj++) {
+        var bf = bj / 3;
+        var branchPoint = project(
+          Math.cos(branch.angle) * branch.length * bf,
+          branch.y - branch.droop * Math.pow(bf, 1.7) + Math.sin(bf * Math.PI) * 3,
+          Math.sin(branch.angle) * branch.length * bf,
+          cosA, sinA
+        );
+        if (bj === 0) ctx.moveTo(branchPoint.sx, branchPoint.sy);
+        else ctx.lineTo(branchPoint.sx, branchPoint.sy);
+      }
+      ctx.strokeStyle = branch.tier < 2 ? 'rgba(53,139,80,0.20)' : 'rgba(44,119,69,0.14)';
+      ctx.lineWidth = Math.max(0.65, (branch.tier < 2 ? 1.1 : 0.8) * unit);
       ctx.stroke();
     }
 
-    // 侧面暖色轮廓光
-    ctx.strokeStyle = 'rgba(255,180,110,0.16)';
-    ctx.lineWidth = Math.max(1, 1.6 * unit);
-    ctx.beginPath();
-    ctx.moveTo(pb.sx - wb / 2, pb.sy);
-    ctx.lineTo(pt.sx - wt / 2, pt.sy);
-    ctx.moveTo(pb.sx + wb / 2, pb.sy);
-    ctx.lineTo(pt.sx + wt / 2, pt.sy);
-    ctx.stroke();
+    var collarDark = sprite('rgba(12,62,36,0.96)');
+    var collarLight = sprite('rgba(51,153,91,0.82)');
+    for (var cp = 0; cp < collarPoints.length; cp++) {
+      var cl = collarPoints[cp];
+      var cq = project(cl.x, cl.y, cl.z, cosA, sinA);
+      var clusterSize = cl.size * cq.s * unit * 17;
+      var clusterPulse = 0.82 + 0.18 * Math.sin(time * 1.7 + cl.seed);
+      ctx.globalAlpha = 0.075 * Math.min(1, cq.s) * clusterPulse;
+      ctx.drawImage(collarDark,
+        cq.sx - clusterSize / 2, cq.sy - clusterSize / 2, clusterSize, clusterSize);
+    }
+
+    ctx.globalCompositeOperation = 'lighter';
+    for (var cp2 = 0; cp2 < collarPoints.length; cp2++) {
+      var cl2 = collarPoints[cp2];
+      var cq2 = project(cl2.x, cl2.y, cl2.z, cosA, sinA);
+      var glowSize = cl2.size * cq2.s * unit * 10;
+      ctx.globalAlpha = 0.055 * Math.min(1, cq2.s);
+      ctx.drawImage(collarLight,
+        cq2.sx - glowSize / 2, cq2.sy - glowSize / 2, glowSize, glowSize);
+    }
     ctx.restore();
 
     ctx.globalCompositeOperation = 'lighter';
@@ -542,6 +939,17 @@
       ctx.globalAlpha = Math.max(0.05, Math.min(0.95, a));
       ctx.drawImage((Math.floor(p.seed * 3) % 2 === 0) ? ns : ns2,
         pr.sx - size / 2, pr.sy - size / 2, size, size);
+    }
+
+    for (var ui = 0; ui < understory.length; ui++) {
+      var up = understory[ui];
+      var ur = project(up.x, up.y, up.z, cosA, sinA);
+      if (ur.s <= 0.05) continue;
+      var utw = 0.72 + 0.28 * Math.sin(time * 2.2 + up.seed);
+      var usize = up.size * ur.s * unit * 5.6;
+      ctx.globalAlpha = clamp(up.bright * utw * Math.min(1, ur.s), 0.10, 0.78);
+      ctx.drawImage((Math.floor(up.seed * 4) % 3 === 0) ? ns2 : ns,
+        ur.sx - usize / 2, ur.sy - usize / 2, usize, usize);
     }
 
     /* --- 装饰灯 --- */
@@ -616,13 +1024,14 @@
     for (var sh = shooters.length - 1; sh >= 0; sh--) {
       var so = shooters[sh];
       so.vy += 0.032 * dt;
+      var travelStep = Math.hypot(so.vx, so.vy);
       so.x += so.vx * dt;
       so.y += so.vy * dt;
-      so.vx *= Math.pow(0.972, dt);
-      so.vy *= Math.pow(0.972, dt);
+      so.vx *= Math.pow(0.988, dt);
+      so.vy *= Math.pow(0.988, dt);
+      so.traveled = (so.traveled || 0) + travelStep * dt;
       so.trail.push({ x: so.x, y: so.y });
-      if (so.trail.length > 10) so.trail.shift();
-      so.life -= so.decay * dt;
+      if (so.trail.length > 14) so.trail.shift();
 
       for (var st = 0; st < so.trail.length; st++) {
         var tp = so.trail[st];
@@ -637,7 +1046,7 @@
       ctx.globalAlpha = 0.95;
       ctx.drawImage(sprite('rgba(255,246,220,1)'), so.x - shs / 2, so.y - shs / 2, shs, shs);
 
-      if (so.life <= 0 || so.y < 40) {
+      if (so.traveled >= so.distance || so.y < 40 || so.x < -20 || so.x > W + 20) {
         explode(so.x, so.y, so.hue);
         shooters.splice(sh, 1);
       }
@@ -704,68 +1113,111 @@
       ctx.beginPath(); ctx.arc(f.x, f.y, Math.max(0.8, f.r * 0.62), 0, 6.283); ctx.fill();
     }
 
-    /* --- 手部火球：跟着手走，挥手拉出火尾，甩手放烟花 --- */
+    /* --- 手部火球：短预测跟随、弯曲火尾、甩手射烟花 --- */
     var ringTarget = cam.hasHand ? 1 : 0;
-    handRing.a += (ringTarget - handRing.a) * 0.16;
+    handRing.a += (ringTarget - handRing.a) * (1 - Math.exp(-dt * 0.48));
 
-    var spd = cam.hasHand ? Math.min(0.12, cam.speed) : 0;
-    var spdN = Math.min(1, spd / 0.045);           // 0~1 归一化摆速
+    var spd = cam.hasHand ? cam.speed : 0;
+    var spdN = clamp((spd - 70) / 1080, 0, 1);
 
     if (cam.hasHand) {
-      handRing.x += (cam.hx * W - handRing.x) * 0.34;
-      handRing.y += (cam.hy * H - handRing.y) * 0.34;
+      var lookAhead = clamp(now - cam.lastPointAt, 0, 28) / 1000;
+      var targetX = clamp(cam.x + cam.vx * lookAhead * 0.72, -20, W + 20);
+      var targetY = clamp(cam.y + cam.vy * lookAhead * 0.72, -20, H + 20);
+      if (handRing.a < 0.08) {
+        handRing.x = targetX;
+        handRing.y = targetY;
+      } else {
+        var followAlpha = 1 - Math.exp(-dt * 0.92);
+        handRing.x += (targetX - handRing.x) * followAlpha;
+        handRing.y += (targetY - handRing.y) * followAlpha;
+      }
+      handRing.trail.push({ x: handRing.x, y: handRing.y });
+      if (handRing.trail.length > 18) handRing.trail.shift();
+    } else {
+      handRing.trail.length = 0;
     }
 
     if (handRing.a > 0.02) {
       var a0 = handRing.a;
 
-      // 1) 彗尾：沿当前运动的反方向拖一段渐细的光尾
-      if (spdN > 0.03) {
-        var vlen = Math.hypot(cam.vx, cam.vy) || 1;
-        var ux = cam.vx / vlen, uy = cam.vy / vlen;
-        var tailLen = 26 + spdN * 130;
-        ctx.lineCap = 'round';
-        for (var seg = 0; seg < 7; seg++) {
-          var s0 = seg / 7, s1 = (seg + 1) / 7;
-          var wgt = 1 - s0;
-          ctx.globalAlpha = a0 * 0.5 * Math.pow(wgt, 1.4);
-          ctx.strokeStyle = 'hsla(' + (30 + s0 * 26) + ',100%,' + (72 - s0 * 26) + '%,1)';
-          ctx.lineWidth = Math.max(1, 13 * wgt * a0);
-          ctx.beginPath();
-          ctx.moveTo(handRing.x - ux * tailLen * s0, handRing.y - uy * tailLen * s0);
-          ctx.lineTo(handRing.x - ux * tailLen * s1, handRing.y - uy * tailLen * s1);
-          ctx.stroke();
+      // 1) 彗尾沿最近真实轨迹弯曲，速度越快越长、越亮
+      if (spdN > 0.015 && handRing.trail.length > 1) {
+        var tailLen = 28 + spdN * 176;
+        var tailPoints = [{ x: handRing.x, y: handRing.y, d: 0 }];
+        var remain = tailLen;
+        var traveled = 0;
+        for (var seg = handRing.trail.length - 1; seg > 0 && remain > 0; seg--) {
+          var p1 = handRing.trail[seg];
+          var p0 = handRing.trail[seg - 1];
+          var segLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+          if (segLen < 0.25) continue;
+          var used = Math.min(1, remain / segLen);
+          var tx = p1.x + (p0.x - p1.x) * used;
+          var ty = p1.y + (p0.y - p1.y) * used;
+          traveled += Math.min(segLen, remain);
+          remain -= segLen;
+          tailPoints.push({ x: tx, y: ty, d: traveled });
+        }
+
+        if (tailPoints.length > 1) {
+          var tailEnd = tailPoints[tailPoints.length - 1];
+          var stampCount = Math.max(12, Math.ceil(tailEnd.d / 3.2));
+          var cursor = 1;
+          var outerSprite = sprite('rgba(255,132,36,0.92)');
+          var tailComposite = ctx.globalCompositeOperation;
+          ctx.globalCompositeOperation = 'source-over';
+
+          // 用密集的径向光斑盖章，避免折线尾在反向挥动时出现尖角。
+          for (var stamp = stampCount; stamp >= 0; stamp--) {
+            var dist = tailEnd.d * stamp / stampCount;
+            while (cursor < tailPoints.length - 1 && tailPoints[cursor].d < dist) cursor++;
+            var q1 = tailPoints[cursor];
+            var q0 = tailPoints[Math.max(0, cursor - 1)];
+            var qSpan = Math.max(0.001, q1.d - q0.d);
+            var qMix = clamp((dist - q0.d) / qSpan, 0, 1);
+            var qx = q0.x + (q1.x - q0.x) * qMix;
+            var qy = q0.y + (q1.y - q0.y) * qMix;
+            var taper = 1 - stamp / stampCount;
+            var softTaper = Math.pow(taper, 1.25);
+
+            var outerR = 3 + (11 + spdN * 10) * softTaper;
+            ctx.globalAlpha = a0 * (0.10 + spdN * 0.08) * Math.pow(taper, 0.72);
+            ctx.drawImage(outerSprite, qx - outerR, qy - outerR, outerR * 2, outerR * 2);
+          }
+          ctx.globalCompositeOperation = tailComposite;
         }
       }
 
-      // 2) 火球本体：外晕 + 内核
-      var glowR = (92 + spdN * 120) * a0 * (0.94 + 0.06 * Math.sin(time * 9));
-      ctx.globalAlpha = (0.42 + spdN * 0.3) * a0;
+      // 2) 火球本体：暖金外晕 + 白炽内核
+      var breathe = 0.95 + 0.05 * Math.sin(time * 8.5);
+      var glowR = (90 + spdN * 92) * a0 * breathe;
+      ctx.globalAlpha = (0.40 + spdN * 0.25) * a0;
       ctx.drawImage(sprite('rgba(255,150,55,0.95)'),
         handRing.x - glowR / 2, handRing.y - glowR / 2, glowR, glowR);
 
-      var midR = glowR * 0.52;
-      ctx.globalAlpha = 0.75 * a0;
+      var midR = glowR * (0.51 + spdN * 0.035);
+      ctx.globalAlpha = (0.70 + spdN * 0.16) * a0;
       ctx.drawImage(sprite('rgba(255,214,130,1)'),
         handRing.x - midR / 2, handRing.y - midR / 2, midR, midR);
 
-      var coreR = (16 + spdN * 12) * a0;
-      ctx.globalAlpha = 0.95 * a0;
+      var coreR = (17 + spdN * 11) * a0 * (1 + 0.04 * Math.sin(time * 13));
+      ctx.globalAlpha = 0.96 * a0;
       ctx.drawImage(sprite('rgba(255,252,238,1)'),
         handRing.x - coreR / 2, handRing.y - coreR / 2, coreR, coreR);
 
-      // 3) 挥手时不断甩出火星
-      if (spd > 0.0035 && sparks.length < 800) {
-        var emitN = Math.min(3, 1 + Math.floor(spdN * 2.2));
-        var baseAng = Math.atan2(-cam.vy, -cam.vx);
+      // 3) 挥手时向运动反方向甩火星
+      if (spd > 125 && sparks.length < 760) {
+        var emitN = Math.min(3, 1 + Math.floor(spdN * 2.4));
+        var baseAng = Math.atan2(-cam.vy || 0, -cam.vx || 0);
         for (var e = 0; e < emitN; e++) {
           var ea = baseAng + (Math.random() - 0.5) * 1.6;
-          var esp = (0.35 + Math.random() * 1.5) * (0.7 + spdN * 0.9);
+          var esp = (0.32 + Math.random() * 1.35) * (0.68 + spdN * 0.9);
           sparks.push({
             x: handRing.x + (Math.random() - 0.5) * 10,
             y: handRing.y + (Math.random() - 0.5) * 10,
-            vx: Math.cos(ea) * esp + cam.vx * W * 0.07,
-            vy: Math.sin(ea) * esp + cam.vy * H * 0.07,
+            vx: Math.cos(ea) * esp + cam.vx * 0.017,
+            vy: Math.sin(ea) * esp + cam.vy * 0.017,
             hue: 26 + Math.random() * 26,
             life: 1,
             decay: 0.03 + Math.random() * 0.03,
@@ -778,16 +1230,17 @@
         }
       }
 
-      // 4) 甩手：沿摆动方向射出一颗烟花，飞一小段再炸
-      if (spd > 0.021 && now - cam.flickAt > 900 && shooters.length < 2) {
+      // 4) 甩手：方向取最近位移，飞 100~300px 后炸开
+      var swipe = readSwipe(now);
+      if (swipe && shooters.length < 3) {
         cam.flickAt = now;
-        var sa = Math.atan2(cam.vy, cam.vx);
-        var power = 4.5 + spdN * 6;
+        var power = 5.2 + clamp((swipe.speed - 700) / 240, 0, 2.9);
         shooters.push({
           x: handRing.x, y: handRing.y,
-          vx: Math.cos(sa) * power,
-          vy: Math.sin(sa) * power,
-          life: 1, decay: 0.036,
+          vx: Math.cos(swipe.angle) * power,
+          vy: Math.sin(swipe.angle) * power,
+          distance: 100 + Math.random() * 200,
+          traveled: 0,
           hue: [30, 12, 350, 195, 45][(Math.random() * 5) | 0],
           trail: []
         });
