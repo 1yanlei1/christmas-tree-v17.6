@@ -1264,11 +1264,7 @@
      八、交互
      ========================================================= */
   function launchAt(x, y) {
-    var tx = x;
-    if (Math.abs(x - cx) < 90 * unit) {
-      tx = x + (x >= cx ? 1 : -1) * (110 + Math.random() * 90);
-    }
-    launchRocket(tx, y);
+    explode(x, y, pickHue());
   }
 
   canvas.addEventListener('click', function (ev) {
