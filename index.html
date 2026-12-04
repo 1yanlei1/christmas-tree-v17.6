@@ -1165,6 +1165,7 @@
           var stampCount = Math.max(12, Math.ceil(tailEnd.d / 3.2));
           var cursor = 1;
           var outerSprite = sprite('rgba(255,132,36,0.92)');
+          var innerSprite = sprite('rgba(255,236,170,0.98)');
           var tailComposite = ctx.globalCompositeOperation;
           ctx.globalCompositeOperation = 'source-over';
 
@@ -1184,27 +1185,121 @@
             var outerR = 3 + (11 + spdN * 10) * softTaper;
             ctx.globalAlpha = a0 * (0.10 + spdN * 0.08) * Math.pow(taper, 0.72);
             ctx.drawImage(outerSprite, qx - outerR, qy - outerR, outerR * 2, outerR * 2);
+
+            var innerR = outerR * (0.28 + spdN * 0.20);
+            ctx.globalAlpha = a0 * (0.12 + spdN * 0.12) * Math.pow(taper, 1.15);
+            ctx.drawImage(innerSprite, qx - innerR, qy - innerR, innerR * 2, innerR * 2);
           }
           ctx.globalCompositeOperation = tailComposite;
         }
       }
 
-      // 2) 火球本体：暖金外晕 + 白炽内核
+      // 2) 火球本体：冷暖光晕、旋转星芒与环绕火花
+      var hx = handRing.x, hy = handRing.y;
       var breathe = 0.95 + 0.05 * Math.sin(time * 8.5);
-      var glowR = (90 + spdN * 92) * a0 * breathe;
-      ctx.globalAlpha = (0.40 + spdN * 0.25) * a0;
+      var glowR = (104 + spdN * 100) * a0 * breathe;
+      ctx.globalCompositeOperation = 'lighter';
+
+      ctx.globalAlpha = (0.13 + spdN * 0.13) * a0;
+      ctx.drawImage(sprite('rgba(92,190,255,0.82)'),
+        hx - glowR * 0.78, hy - glowR * 0.78, glowR * 1.56, glowR * 1.56);
+
+      ctx.globalAlpha = (0.30 + spdN * 0.20) * a0;
+      ctx.drawImage(sprite('rgba(255,92,28,0.92)'),
+        hx - glowR * 0.62, hy - glowR * 0.62, glowR * 1.24, glowR * 1.24);
+
+      ctx.globalAlpha = (0.42 + spdN * 0.24) * a0;
       ctx.drawImage(sprite('rgba(255,150,55,0.95)'),
-        handRing.x - glowR / 2, handRing.y - glowR / 2, glowR, glowR);
+        hx - glowR / 2, hy - glowR / 2, glowR, glowR);
 
       var midR = glowR * (0.51 + spdN * 0.035);
-      ctx.globalAlpha = (0.70 + spdN * 0.16) * a0;
+      ctx.globalAlpha = (0.76 + spdN * 0.16) * a0;
       ctx.drawImage(sprite('rgba(255,214,130,1)'),
-        handRing.x - midR / 2, handRing.y - midR / 2, midR, midR);
+        hx - midR / 2, hy - midR / 2, midR, midR);
 
-      var coreR = (17 + spdN * 11) * a0 * (1 + 0.04 * Math.sin(time * 13));
+      var coreR = (21 + spdN * 15) * a0 * (1 + 0.04 * Math.sin(time * 13));
+      var raySpin = time * 1.35;
+
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.rotate(time * 1.9);
+      for (var flame = 0; flame < 3; flame++) {
+        ctx.rotate(2.0944);
+        var flameW = coreR * (2.25 + flame * 0.18);
+        var flameH = coreR * (0.82 + flame * 0.10);
+        ctx.globalAlpha = a0 * (0.34 + spdN * 0.16);
+        ctx.drawImage(sprite(flame === 1 ? 'rgba(255,218,108,0.94)' : 'rgba(255,116,30,0.86)'),
+          coreR * 0.72, -flameH / 2, flameW, flameH);
+      }
+      ctx.restore();
+
+      ctx.lineCap = 'round';
+      for (var rayIndex = 0; rayIndex < 12; rayIndex++) {
+        var rayAngle = raySpin + rayIndex * 0.5236;
+        var rayBase = (52 + spdN * 18) * a0;
+        var rayLen = rayBase * (1.12 + (rayIndex % 3) * 0.18)
+          + (5 + spdN * 9) * (0.55 + 0.45 * Math.sin(time * 4.6 + rayIndex));
+        ctx.globalAlpha = a0 * (rayIndex % 2 ? 0.56 : 0.78);
+        ctx.strokeStyle = rayIndex % 2
+          ? 'rgba(255,172,72,0.95)'
+          : (rayIndex % 4 === 0 ? 'rgba(164,229,255,0.88)' : 'rgba(255,244,190,0.98)');
+        ctx.lineWidth = rayIndex % 2 ? 1.6 : 2.5;
+        ctx.beginPath();
+        ctx.moveTo(hx + Math.cos(rayAngle) * coreR * 0.92,
+                   hy + Math.sin(rayAngle) * coreR * 0.92);
+        ctx.lineTo(hx + Math.cos(rayAngle) * rayLen,
+                   hy + Math.sin(rayAngle) * rayLen);
+        ctx.stroke();
+      }
+
+      var orbitGold = sprite('rgba(255,226,145,1)');
+      var orbitIce = sprite('rgba(164,229,255,0.95)');
+      for (var orb = 0; orb < 8; orb++) {
+        var orbAngle = time * (1.45 + orb * 0.09) + orb * 0.785;
+        var orbR = (48 + spdN * 20) * a0 + (orb % 3) * 8;
+        var ox = hx + Math.cos(orbAngle) * orbR;
+        var oy = hy + Math.sin(orbAngle * 1.16) * orbR * 0.65;
+        var orbSize = 7 + (orb % 3) * 2.5 + spdN * 4;
+        ctx.globalAlpha = a0 * (0.52 + 0.36 * (0.5 + 0.5 * Math.sin(time * 5 + orb)));
+        ctx.drawImage(orb === 2 || orb === 6 ? orbitIce : orbitGold,
+          ox - orbSize / 2, oy - orbSize / 2, orbSize, orbSize);
+      }
+
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.rotate(-time * 0.72);
+      ctx.globalAlpha = a0 * (0.20 + spdN * 0.18);
+      ctx.strokeStyle = 'rgba(255,220,146,0.92)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([5, 10]);
+      ctx.beginPath();
+      ctx.arc(0, 0, coreR * 3.4, 0, 6.283);
+      ctx.stroke();
+      ctx.rotate(1.05);
+      ctx.globalAlpha = a0 * 0.16;
+      ctx.strokeStyle = 'rgba(156,224,255,0.9)';
+      ctx.setLineDash([3, 13]);
+      ctx.beginPath();
+      ctx.arc(0, 0, coreR * 4.2, 0, 6.283);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      var flickAge = now - cam.flickAt;
+      if (flickAge >= 0 && flickAge < 520) {
+        var flickLife = 1 - flickAge / 520;
+        ctx.globalAlpha = a0 * flickLife * 0.85;
+        ctx.strokeStyle = 'rgba(255,205,126,0.95)';
+        ctx.lineWidth = 1.5 + flickLife * 3.5;
+        ctx.beginPath();
+        ctx.arc(hx, hy, coreR * (1.2 + (1 - flickLife) * 4.8), 0, 6.283);
+        ctx.stroke();
+      }
+
       ctx.globalAlpha = 0.96 * a0;
       ctx.drawImage(sprite('rgba(255,252,238,1)'),
-        handRing.x - coreR / 2, handRing.y - coreR / 2, coreR, coreR);
+        hx - coreR / 2, hy - coreR / 2, coreR, coreR);
+      ctx.globalCompositeOperation = 'source-over';
 
       // 3) 挥手时向运动反方向甩火星
       if (spd > 125 && sparks.length < 760) {
